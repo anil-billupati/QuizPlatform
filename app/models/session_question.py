@@ -15,6 +15,7 @@ class SessionQuestion(Base):
     shown_at = Column(DateTime, nullable=True, default=None)
     answered_at = Column(DateTime, nullable=True)
     status = Column(String(length=50), nullable=False, default="pending")
+    question_deadline = Column(DateTime, nullable=True)
 
     session = relationship("QuizSession", back_populates="session_questions")
     question = relationship("Question", back_populates="session_questions")

@@ -16,5 +16,5 @@ class QuestionWithoutAnswer(BaseModel):
 class QuestionFetchResponse(BaseModel):
     session_question_id: int
     question: QuestionWithoutAnswer
-    remaining_time: int  # in seconds
-    question_number: int  # current question number out of 5
+    time_remaining_seconds: int
+    question_number: int

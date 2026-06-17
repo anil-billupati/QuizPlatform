@@ -1,9 +1,11 @@
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import desc
+from sqlalchemy import case, desc, func
 
 from app.db.session import get_db
+from app.models.answer import Answer
+from app.models.question import Question
 from app.models.quiz import Quiz
 from app.models.result import Result
 from app.models.quiz_session import QuizSession
@@ -24,13 +26,40 @@ async def get_leaderboard(
     if quiz is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz not found")
 
-    # Get all completed results for this quiz, ordered by score DESC, completion_time ASC
+    # Subquery: sum difficulty weights for correctly answered questions per session
+    # hard=3, medium=2, easy=1 — used as tiebreaker when scores are equal
+    difficulty_score_subquery = (
+        select(
+            Answer.session_id,
+            func.coalesce(
+                func.sum(
+                    case(
+                        (Question.difficulty == "hard", 3),
+                        (Question.difficulty == "medium", 2),
+                        else_=1,
+                    )
+                ),
+                0,
+            ).label("difficulty_score"),
+        )
+        .join(Question, Answer.question_id == Question.id)
+        .filter(Answer.correct == True)
+        .group_by(Answer.session_id)
+        .subquery()
+    )
+
+    # Get all completed results ordered by: score DESC → difficulty score DESC → time taken ASC
     query = (
-        select(Result, QuizSession, User)
+        select(Result, QuizSession, User, difficulty_score_subquery.c.difficulty_score)
         .join(QuizSession, Result.session_id == QuizSession.id)
         .join(User, QuizSession.user_id == User.id)
+        .outerjoin(difficulty_score_subquery, difficulty_score_subquery.c.session_id == QuizSession.id)
         .filter(QuizSession.quiz_id == quiz_id, QuizSession.completed == True)
-        .order_by(desc(Result.score), (Result.completed_at - QuizSession.started_at))
+        .order_by(
+            desc(Result.score),
+            desc(func.coalesce(difficulty_score_subquery.c.difficulty_score, 0)),
+            (Result.completed_at - QuizSession.started_at),
+        )
     )
 
     result_set = await db.execute(query)
@@ -38,7 +67,7 @@ async def get_leaderboard(
 
     # Build leaderboard entries
     entries = []
-    for rank, (res, session, user) in enumerate(results, 1):
+    for rank, (res, session, user, _difficulty_score) in enumerate(results, 1):
         time_taken = int((res.completed_at - session.started_at).total_seconds())
         entry = LeaderboardEntry(
             rank=rank,

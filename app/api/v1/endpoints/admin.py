@@ -1,12 +1,15 @@
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func
 
 from app.core.security import get_current_admin_user
 from app.db.session import get_db
 from app.models.question import Question
 from app.models.quiz import Quiz
+from app.models.quiz_registration import QuizRegistration
 from app.models.quiz_session import QuizSession
 from app.models.user import User
 from app.schemas.auth import UserResponse
@@ -33,6 +36,9 @@ async def create_quiz(
         description=quiz_in.description,
         active=quiz_in.active,
         created_by_id=current_user.id,
+        start_time=quiz_in.start_time,
+        end_time=quiz_in.end_time,
+        max_participants=quiz_in.max_participants,
     )
     db.add(quiz)
     await db.commit()
@@ -67,6 +73,21 @@ async def update_quiz(
         quiz.description = quiz_in.description
     if quiz_in.active is not None:
         quiz.active = quiz_in.active
+    if quiz_in.start_time is not None:
+        quiz.start_time = quiz_in.start_time
+    if quiz_in.end_time is not None:
+        quiz.end_time = quiz_in.end_time
+    if quiz_in.max_participants is not None:
+        quiz.max_participants = quiz_in.max_participants
+
+    # Cross-validate with merged values (handles partial updates)
+    final_start = quiz.start_time
+    final_end = quiz.end_time
+    if final_start and final_end and final_end <= final_start:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="end_time must be after start_time",
+        )
 
     db.add(quiz)
     await db.commit()
@@ -96,7 +117,6 @@ async def create_question(
     db: AsyncSession = Depends(get_db),
     current_user=Depends(get_current_admin_user),
 ):
-    # Ensure quiz exists before adding question
     result = await db.execute(select(Quiz).filter(Quiz.id == question_in.quiz_id))
     quiz = result.scalar_one_or_none()
     if quiz is None:
@@ -216,36 +236,43 @@ async def get_admin_dashboard(
     db: AsyncSession = Depends(get_db),
     current_user=Depends(get_current_admin_user),
 ):
-    """
-    Retrieve platform-wide metrics and statistics for administrators.
-    
-    Returns aggregated data including:
-    - Total number of registered users
-    - Total number of quizzes
-    - Total number of questions
-    - Count of active quiz sessions
-    - Count of completed quiz sessions
-    
-    **Requires:** Admin role
-    """    # Count total users
+    now = datetime.utcnow()
+
     result = await db.execute(select(func.count(User.id)))
     total_users = result.scalar() or 0
 
-    # Count total quizzes
     result = await db.execute(select(func.count(Quiz.id)))
     total_quizzes = result.scalar() or 0
 
-    # Count total questions
     result = await db.execute(select(func.count(Question.id)))
     total_questions = result.scalar() or 0
 
-    # Count active sessions (completed = False)
     result = await db.execute(select(func.count(QuizSession.id)).filter(QuizSession.completed == False))
     active_sessions = result.scalar() or 0
 
-    # Count completed sessions (completed = True)
     result = await db.execute(select(func.count(QuizSession.id)).filter(QuizSession.completed == True))
     completed_sessions = result.scalar() or 0
+
+    result = await db.execute(select(func.count(QuizRegistration.id)))
+    total_registrations = result.scalar() or 0
+
+    result = await db.execute(
+        select(func.count(Quiz.id)).filter(
+            Quiz.active == True,
+            Quiz.start_time != None,
+            Quiz.start_time > now,
+        )
+    )
+    upcoming_quiz_count = result.scalar() or 0
+
+    result = await db.execute(
+        select(func.count(Quiz.id)).filter(
+            Quiz.active == True,
+            Quiz.end_time != None,
+            Quiz.end_time < now,
+        )
+    )
+    ended_quiz_count = result.scalar() or 0
 
     return AdminDashboardMetrics(
         total_users=total_users,
@@ -253,4 +280,7 @@ async def get_admin_dashboard(
         total_questions=total_questions,
         active_sessions=active_sessions,
         completed_sessions=completed_sessions,
+        total_registrations=total_registrations,
+        upcoming_quiz_count=upcoming_quiz_count,
+        ended_quiz_count=ended_quiz_count,
     )
